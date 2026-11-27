@@ -146,7 +146,7 @@ The quirk is keyed to the **vendor and product identifier**, not to the system:
 - any other enclosure with a different bridge keeps using `uas`, unchanged;
 - another enclosure with the same JMS583 chip receives the same rule, because the identifier matches.
 
-Nothing else is touched: no VirtualBox setting, no `/etc/fstab` entry, no udev rule.
+Nothing else is touched: no application setting, no `/etc/fstab` entry, no udev rule.
 
 ## Before you conclude it is the driver
 
