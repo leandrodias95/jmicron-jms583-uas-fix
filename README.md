@@ -16,7 +16,7 @@ usb 2-3: new SuperSpeed USB device number 16 using xhci_hcd
 sd 2:0:0:0: [sdc] Attached SCSI disk
 ```
 
-Note the last two lines: the device physically re-enumerated. Nothing in the software stack caused it, and nothing in the software stack could survive it.
+Note the last two lines: the device physically re-enumerated. Nothing in the software stack caused it, and nothing in the software stack can survive it.
 
 ## Root cause
 
@@ -25,69 +25,89 @@ The bridge was bound to the **UAS** driver (`uas`), which uses USB Attached SCSI
 The device identity:
 
 ```
-idVendor=152d  idProduct=a583  (JMicron Technology Corp. / JMicron USA)
+idVendor=152d  idProduct=a583  (JMicron Technology Corp.)
 Product: External
 ```
 
 ## The fix
 
-Tell the kernel to ignore the UAS interface for this specific device identifier, so the generic `usb-storage` driver (Bulk-Only Transport) claims it instead.
+Tell the kernel to **ignore the UAS interface for this device**, so the generic `usb-storage` driver (Bulk-Only Transport) claims it instead.
 
-The kernel accepts a per-device quirk list through the `usbcore.quirks` parameter. The flag `k` means **ignore UAS**.
+There are two parameters in the kernel, and mixing them up is the most common mistake:
 
-### Apply immediately (survives until reboot)
+| Parameter | What it controls | Flag for "ignore UAS"? |
+| --- | --- | --- |
+| `usb-storage.quirks=VID:PID:flags` | quirks **of the usb-storage driver**, flags `a` to `z` | **`u` = IGNORE_UAS** |
+| `usbcore.quirks=VID:PID:flags` | quirks of the **USB core**, flags `a` to `r` only | **does not exist** |
+
+So the correct flag is `u` **on `usb-storage.quirks`**, not on `usbcore.quirks`. Using `usbcore.quirks=...:k` does something else entirely (`k` means "disable link power management"), and the drive stays on UAS.
+
+### Apply immediately (until reboot)
 
 ```bash
-echo -n "152d:a583:k" | sudo tee /sys/module/usbcore/parameters/quirks
+echo -n "152d:a583:u" | sudo tee /sys/module/usb-storage/parameters/quirks
 ```
 
-Then re-enumerate the device so the quirk is read at probe time. Either unplug and replug it, or rebind in software:
+The quirk is read when the device is probed, so the device must be re-enumerated. Either unplug and replug it, or rebind in software:
 
 ```bash
 # find the USB path of the device, for example 2-3
 lsusb -t
 
-# force a clean re-enumeration
+# release the uas driver and re-enumerate
+IF=$(ls /sys/bus/usb/drivers/uas | grep ':1.0')
+[ -n "$IF" ] && echo -n "$IF" | sudo tee /sys/bus/usb/drivers/uas/unbind
+
 echo 0 | sudo tee /sys/bus/usb/devices/2-3/authorized
 sleep 2
 echo 1 | sudo tee /sys/bus/usb/devices/2-3/authorized
 ```
 
-> Important: the quirk is read when the device is enumerated. Writing the parameter while the device is already bound to `uas` does **not** move it. Unplug and replug, or reboot.
+The kernel then logs:
+
+```
+usb 2-3: UAS is ignored for this device, using usb-storage instead
+```
 
 ### Apply permanently (survives reboot)
 
-Edit `/etc/default/grub` and append the parameter to the default command line:
+Edit `/etc/default/grub` and append to the default command line:
 
 ```
-GRUB_CMDLINE_LINUX_DEFAULT="quiet splash usbcore.quirks=152d:a583:k"
+GRUB_CMDLINE_LINUX_DEFAULT="quiet splash usb-storage.quirks=152d:a583:u"
 ```
 
-Then regenerate the configuration:
+Then:
 
 ```bash
 sudo cp /etc/default/grub /etc/default/grub.bak
 sudo update-grub
-```
-
-Confirm it reached the generated file:
-
-```bash
-grep -c "usbcore.quirks=152d:a583:k" /boot/grub/grub.cfg
+grep -c "usb-storage.quirks=152d:a583:u" /boot/grub/grub.cfg
 ```
 
 A value of 3 is normal on Debian and Ubuntu (default entry plus recovery entries).
+
+Optional, for flaky enclosures that also drop on link power management, add the USB core flag `k` in a separate parameter:
+
+```
+usbcore.quirks=152d:a583:k
+```
+
+That one disables LPM. It does **not** turn off UAS.
 
 ## Verify
 
 After the reboot or the re-plug:
 
 ```bash
-# the interface should be owned by usb-storage, not by uas
+# who owns the interface
 for d in uas usb-storage; do
   printf "%s: " "$d"
   ls /sys/bus/usb/drivers/$d 2>/dev/null | grep ':1.0' || echo none
 done
+
+# what the kernel decided
+dmesg | grep -i "UAS is ignored"
 ```
 
 Expected:
@@ -96,14 +116,6 @@ Expected:
 uas: none
 usb-storage: 2-3:1.0
 ```
-
-And:
-
-```bash
-lsusb -t | grep -A2 152d
-```
-
-should show `Driver=usb-storage` for that device.
 
 ## Recover the filesystem after a drop
 
@@ -114,20 +126,18 @@ sudo umount /media/$USER/<label>
 sudo e2fsck -f -y -C 0 /dev/sdX1
 ```
 
-In the case documented here, `e2fsck` recovered the journal, rewrote the block count and reported a consistent filesystem afterwards, with no file loss.
+In the case documented here, `e2fsck` recovered the journal and left the filesystem consistent, with no file loss.
 
 ## Trade-off
 
-This is a speed for stability trade.
+This is speed for stability.
 
-| Driver | Sequential read (USB 3.0 enclosure with SATA SSD) |
+| Driver | Sequential write (USB 3.0 enclosure with SATA SSD) |
 | --- | --- |
-| `uas` (with command queuing) | 350 to 450 MB/s |
-| `usb-storage` (BOT) | 200 to 280 MB/s |
+| `uas` (command queuing) | up to 450 MB/s |
+| `usb-storage` (BOT) | 200 to 400 MB/s |
 
 Small file operations and directory listing are unaffected in practice. Large sequential copies and anything that boots or runs from the device notice it.
-
-If stability matters more than peak throughput, take the fix. That was the case here.
 
 ## Rollback
 
@@ -150,7 +160,7 @@ Nothing else is touched: no application setting, no `/etc/fstab` entry, no udev 
 
 ## Before you conclude it is the driver
 
-If the disconnect persists after the quirk is confirmed active, the cause is hardware, not the driver:
+If the disconnect persists after the quirk is confirmed active, the cause is hardware:
 
 - power delivery (bus-powered enclosure on a hub, or a marginal cable);
 - thermal throttling or a firmware bug that resets the bridge;
@@ -167,9 +177,9 @@ No reset during the whole write is the proof.
 
 ## References
 
-- Linux kernel USB quirk flags: `include/linux/usb/quirks.h`
-- `usbcore.quirks` module parameter documentation
-- `Documentation/admin-guide/kernel-parameters.txt`
+- `Documentation/admin-guide/kernel-parameters.txt`, entries `usb-storage.quirks` and `usbcore.quirks`
+- `drivers/usb/storage/usual-tables.c`, the `usb_stor_quirks` table, where `u` maps to `US_FL_IGNORE_UAS`
+- `include/linux/usb/quirks.h`, the flags accepted by `usbcore.quirks`
 
 ## Disclaimer
 

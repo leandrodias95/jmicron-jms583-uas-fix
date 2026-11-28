@@ -1,9 +1,9 @@
 #!/bin/sh
-# Check whether the JMicron JMS583 quirk took effect.
+# Check whether the JMicron JMS583 UAS quirk took effect.
 # Usage: sh verify.sh
 set -e
-echo "=== quirk parameter ==="
-cat /sys/module/usbcore/parameters/quirks 2>/dev/null || echo "(not set)"
+echo "=== usb-storage quirk (must contain u) ==="
+cat /sys/module/usb-storage/parameters/quirks 2>/dev/null || echo "(not set)"
 echo
 echo "=== which driver owns the USB interface ==="
 for d in uas usb-storage; do
@@ -12,7 +12,7 @@ for d in uas usb-storage; do
   if [ -n "$found" ]; then echo "$found"; else echo "none"; fi
 done
 echo
-echo "=== device tree ==="
-lsusb -t | grep -B1 -A2 "152d" || lsusb -t | grep -i "Driver=usb-storage"
+echo "=== kernel confirmation ==="
+dmesg 2>/dev/null | grep -i "UAS is ignored" | tail -2 || echo "(no message found, try after a replug)"
 echo
-echo "Expected after the fix: uas none, usb-storage lists the interface."
+echo "Expected: usb-storage lists the interface, uas shows none, and the kernel says UAS is ignored."
